@@ -19,6 +19,7 @@
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/scheduler.h"
+#include "runtime/engine/scheduler_trace.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/worker_fault.h"
@@ -120,6 +121,7 @@ public:
           pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
                   context_cost),
           resources_(make_resource_manager(options, std::move(context_cost))),
+          trace_(options.scheduler_trace_jsonl, "qwen3_5", options.max_concurrency),
           suspend_options_(options.suspend) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
@@ -427,7 +429,10 @@ public:
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
-            for (const std::shared_ptr<Request>& request : requests) { pending_.push_back(request); }
+            for (const std::shared_ptr<Request>& request : requests) {
+                pending_.push_back(request);
+                trace_request(request, TraceState::Queued, -1);
+            }
         }
         request_admission_check();
         queue_cv_.notify_one();
@@ -924,6 +929,58 @@ private:
         bool active_ = true;
     };
 
+    // Observation never changes request state or takes a scheduler lock. A request's trace
+    // fields are worker-owned after its queue event was published under queue_mutex_.
+    void trace_request(const std::shared_ptr<Request>& request, TraceState state,
+                       std::int32_t lane = -2,
+                       std::optional<std::uint32_t> generated = std::nullopt) noexcept {
+        if (!trace_.enabled() || request->trace_terminal) { return; }
+        const bool terminal = state == TraceState::Completed || state == TraceState::Cancelled ||
+                              state == TraceState::Error;
+        if (lane == -2) {
+            lane = request->lane ? static_cast<std::int32_t>(request->lane->value)
+                                 : (terminal ? request->trace_lane : -1);
+        }
+        const auto code = static_cast<std::uint8_t>(state);
+        const auto epoch = trace_.dropped();
+        if (request->trace_state == code && request->trace_lane == lane && !terminal &&
+            request->trace_epoch == epoch) { return; }
+        request->trace_epoch = epoch;
+        request->trace_state = code;
+        request->trace_lane = lane;
+        request->trace_terminal = terminal;
+        const auto reused = request->admitted_begin ? request->admitted_begin->reused_prompt_tokens : 0U;
+        trace_.state(request->id, state, lane, request->observation.trace_context,
+                     request->prompt_summary.prompt_tokens,
+                     generated.value_or(static_cast<std::uint32_t>(request->generated.size())), reused);
+    }
+
+    void trace_active(const std::shared_ptr<Request>& request) noexcept {
+        if (!trace_.enabled() || !request) { return; }
+        TraceState state = TraceState::PrefillReady;
+        if (request->capture_pending) { state = TraceState::CaptureWait; }
+        else if (request->lease_hold) { state = TraceState::KvWait; }
+        else if (request->is_model_finished()) { state = TraceState::TerminalPending; }
+        else if (request->is_control_ready()) { state = TraceState::ControlReady; }
+        else if (request->trace_grammar_wait) { state = TraceState::GrammarWait; }
+        else if (request->is_decode_ready()) { state = TraceState::DecodeReady; }
+        else if (request->is_materializing()) { state = TraceState::Materializing; }
+        trace_request(request, state);
+    }
+
+    [[nodiscard]] std::array<TraceMember, kMaximumConcurrency>
+    trace_members(std::span<const std::uint32_t> lanes) const noexcept {
+        std::array<TraceMember, kMaximumConcurrency> members{};
+        if (!trace_.enabled()) { return members; }
+        for (std::size_t row = 0; row < lanes.size() && row < members.size(); ++row) {
+            const auto lane = lanes[row];
+            if (lane < max_concurrency_ && slots_[lane]) {
+                members[row] = {slots_[lane]->id, static_cast<std::int32_t>(lane)};
+            }
+        }
+        return members;
+    }
+
     void publish_runtime_stats() {
         HostPhaseMeasurement measurement = begin_host_phase();
         std::optional<nvtx::ScopedRange> phase_range;
@@ -943,6 +1000,9 @@ private:
                 pending_.begin(), pending_.end(),
                 [](const std::shared_ptr<Request>& request) { return request->parked; }));
             const Clock::time_point now = Clock::now();
+            if (trace_.enabled()) {
+                for (const auto& request : pending_) { trace_request(request, TraceState::Queued, -1); }
+            }
             for (const auto& request : pending_) {
                 if (snapshot.queue_entries == RuntimeStats::kQueueReportCap) { break; }
                 snapshot.queue[snapshot.queue_entries++] = RuntimeStats::QueueEntry{
@@ -956,6 +1016,7 @@ private:
         snapshot.materializing_requests = materializing_.has_value() ? 1U : 0U;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] == nullptr) { continue; }
+            trace_active(slots_[lane]);
             ++snapshot.running_requests;
             if (slots_[lane]->is_prefilling() && !slots_[lane]->capture_pending) {
                 ++snapshot.prefilling_requests;
@@ -964,6 +1025,9 @@ private:
             if (slots_[lane]->capture_pending) { ++snapshot.capture_pending_requests; }
             if (slots_[lane]->terminal_reason) { ++snapshot.terminal_pending_requests; }
         }
+        trace_.counters(snapshot.waiting_requests, snapshot.running_requests,
+                        snapshot.prefilling_requests, snapshot.decode_ready_requests,
+                        snapshot.device_kv_occupied_tokens);
         std::vector<SlotState> slot_snapshot;
         if constexpr (kLegacyContextCache) { slot_snapshot = collect_slot_states(); }
         detail_range.reset();
@@ -1405,6 +1469,7 @@ private:
             if (request->response_done) { return; }
             request->error         = std::move(error);
             request->response_done = true;
+            trace_request(request, scheduler_trace_error_state(request->error));
         }
         if (mark_completed(request)) { release_reserved_capacity(); }
         request->cv.notify_one();
@@ -1434,12 +1499,14 @@ private:
             if (!request->response_done) {
                 request->error         = error;
                 request->response_done = true;
+                trace_request(request, scheduler_trace_error_state(error));
             }
             if (request->consumer_released && !request->capacity_released) {
                 request->capacity_released = true;
                 release_capacity            = true;
             }
         } catch (...) {}
+        trace_request(request, scheduler_trace_error_state(error));
         if (release_capacity) { try { release_reserved_capacity(); } catch (...) {} }
         try { request->cv.notify_one(); } catch (...) {}
     }
@@ -1559,6 +1626,9 @@ private:
             if (request->response_done) { return; }
             request->result        = std::move(result);
             request->response_done = true;
+            trace_request(request, reason == FinishReason::Cancelled ? TraceState::Cancelled
+                                                                    : TraceState::Completed,
+                          -2, static_cast<std::uint32_t>(request->result.generated_token_ids.size()));
         }
         if (mark_completed(request)) { release_reserved_capacity(); }
         request->cv.notify_one();
@@ -1637,6 +1707,8 @@ private:
         {
             std::lock_guard lock(queue_mutex_);
             pending_.push_front(request);
+            request->trace_grammar_wait = false;
+            trace_request(request, TraceState::Queued, -1);
         }
         request_admission_check();
     }
@@ -1826,6 +1898,8 @@ private:
                                     boundary);
                 continue;
             }
+            slots_[membership.lanes[row]]->trace_grammar_wait = !readiness.ready;
+            trace_active(slots_[membership.lanes[row]]);
             if (!readiness.ready) { continue; }
             membership.lanes[kept]     = membership.lanes[row];
             membership.sequences[kept] = membership.sequences[row];
@@ -2581,10 +2655,13 @@ private:
         const std::uint32_t planned     = std::min(prefill_chunk_, remaining_prompt(lane));
         const std::uint32_t step_cap    = paced_prefill_cap(lane);
         setup.finish();
+        const TraceMember member{request->id, static_cast<std::int32_t>(lane)};
+        SchedulerTraceStep trace_step(trace_, TracePhase::Prefill, std::span(&member, 1));
         ProgramCallScope program_call(*this);
         auto progress = instance_.program->advance_prefill(
             *request->sequence, &program_call.failed_timing(), step_cap);
         program_call.finish(progress.timing);
+        trace_step.finish(progress.processed_prompt_tokens);
         cumulative_stats_.prefill_seconds_total +=
             static_cast<double>(progress.timing.elapsed_ns()) * 1e-9;
         if (progress.processed_prompt_tokens != 0) {
@@ -2623,11 +2700,15 @@ private:
         scheduler_.record_prefill_units(ran);
         setup.finish();
         {
+            const auto members = trace_members(lanes);
+            SchedulerTraceStep trace_step(trace_, TracePhase::Prefill,
+                                          std::span(members.data(), lanes.size()));
             ProgramCallScope program_call(*this);
             const runtime::ExecutionTiming timing = instance_.program->prefill_batch(
                 std::span<const SequenceHandle>(sequences.data(), lanes.size()),
                 &program_call.failed_timing());
             program_call.finish(timing);
+            trace_step.finish();
             cumulative_stats_.prefill_seconds_total +=
                 static_cast<double>(timing.elapsed_ns()) * 1e-9;
             ++cumulative_stats_.shared_prefill_passes;
@@ -2802,7 +2883,16 @@ private:
             break;
         }
 
+        const auto trace_owner = materializing_ ? materializing_->request : capture;
+        const std::int32_t trace_lane = materializing_
+            ? static_cast<std::int32_t>(materializing_->destination.value)
+            : (capture && capture->lane ? static_cast<std::int32_t>(capture->lane->value) : -1);
+        const TraceMember trace_member{trace_owner ? trace_owner->id : 0, trace_lane};
+        SchedulerTraceStep trace_step(trace_, TracePhase::Materialize,
+            trace_owner && trace_lane >= 0 ? std::span(&trace_member, 1)
+                                           : std::span<const TraceMember>{});
         auto outcome = resources_.progress_context_transaction(*instance_.program, cancellation);
+        trace_step.finish();
         return std::visit(
             [&](auto&& terminal) -> AdmissionProgress {
                 using Outcome = std::decay_t<decltype(terminal)>;
@@ -2992,6 +3082,7 @@ private:
         }
         request->model_state = EngineRequestState::Materializing;
         materializing_.emplace(std::move(control));
+        trace_request(request, TraceState::Materializing, static_cast<std::int32_t>(lane));
         scheduler_.commit_admission(std::move(grant));
         publish_generation_start(
             request, BeginSummary{.prompt_tokens        = summary.prompt_tokens,
@@ -3193,10 +3284,14 @@ private:
                           const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange decode_range(nvtx::Name::Decode, nvtx::Category::Decode,
                                        static_cast<std::uint64_t>(membership.size));
+        const auto members = trace_members(membership.lane_span());
+        SchedulerTraceStep trace_step(trace_, TracePhase::Decode,
+                                      std::span(members.data(), membership.size));
         ProgramCallScope program_call(*this);
         auto pending = instance_.program->decode(
             membership.sequence_span(), membership.budget_span(), &program_call.failed_timing());
         program_call.finish(pending.execution_timing());
+        trace_step.finish();
         cumulative_stats_.decode_seconds_total +=
             static_cast<double>(pending.execution_timing().elapsed_ns()) * 1e-9;
         pacing_.round_done(pending.execution_timing().elapsed_ns());
@@ -3366,6 +3461,9 @@ private:
                 request->generated.insert(request->generated.end(), tokens.begin(), tokens.end());
             }
             phase.pause_range();
+            const auto members = trace_members(membership.lane_span());
+            SchedulerTraceStep trace_step(trace_, TracePhase::Control,
+                                          std::span(members.data(), membership.size));
             ProgramCallScope program_call(*this);
             const runtime::ExecutionTiming timing = instance_.program->append_forced_tokens(
                 membership.sequence_span(), membership.tokens, membership.row_stride,
@@ -3373,6 +3471,7 @@ private:
                                                               membership.size),
                 &program_call.failed_timing());
             program_call.finish(timing);
+            trace_step.finish();
             // Forced control tokens are counted as committed decode tokens below, so their
             // execution time belongs to the decode total as well.
             cumulative_stats_.decode_seconds_total +=
@@ -3983,6 +4082,7 @@ private:
     const std::exception_ptr oom_fallback_error_ = std::make_exception_ptr(
         RequestError(RequestErrorKind::Overloaded, "engine out of memory during execution"));
     DiagnosticObserver diagnostics_;
+    SchedulerTrace trace_;
     // Model residency. The snapshots exist only when suspend is enabled and are touched under the
     // execution mutex; the flags are also read by submit and is_available without it.
     const ModelSuspendOptions suspend_options_;

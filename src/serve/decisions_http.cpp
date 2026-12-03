@@ -125,6 +125,13 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
     }
     GenerationService& service = lease.service();
     const auto cancelled       = [&req] { return client_disconnected(req); };
+    const ninfer::GenerationObservationOptions trace_observation{
+        .phase_timings = true,
+        .trace_context = scheduler_trace_context(req, "http-read-" + std::to_string(++request_seq_)),
+    };
+    if (!options_.scheduler_trace_jsonl.empty()) {
+        res.set_header("X-NInfer-Trace-Request-Id", trace_observation.trace_context.request_id);
+    }
     // A read is never continued, so its own continuation is the first the cache evicts, and it
     // starts no session lineage.
     const ninfer::ContextCacheHints read_cache{
@@ -146,7 +153,7 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         if (service.runs_branches() && !has_media) {
             try {
                 branched.emplace(
-                    service.submit_branches(reads, {.phase_timings = true}, cancelled, read_cache));
+                    service.submit_branches(reads, trace_observation, cancelled, read_cache));
             } catch (const std::length_error&) {
                 // A read longer past the state than one shared pass holds: the windows read them.
             }
@@ -182,7 +189,7 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
                 std::min(begin == 0 ? std::size_t{1} : begin + lanes, reads.size());
             std::vector<StagedRequest> staged;
             for (std::size_t index = begin; index < end; ++index) {
-                staged.push_back(service.stage_read(reads[index], {.phase_timings = true},
+                staged.push_back(service.stage_read(reads[index], trace_observation,
                                                     cancelled, read_cache));
             }
             std::vector<PreparedRequest> batch = service.submit_group(std::move(staged));
@@ -224,7 +231,7 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
             std::vector<StagedRequest> staged;
             for (std::size_t index = begin; index < end; ++index) {
                 staged.push_back(service.stage(requests[index], GenerationConsumerMode::Aggregate,
-                                               {.phase_timings = true}, cancelled, read_cache));
+                                               trace_observation, cancelled, read_cache));
             }
             std::vector<PreparedRequest> batch = service.submit_group(std::move(staged));
             std::vector<std::shared_ptr<RequestLifecycle>> lifecycles;

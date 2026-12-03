@@ -1,5 +1,8 @@
 # Inkling 2 Mini
 
+The serving core is instrumented for the [native scheduler timeline](scheduler-timeline.md):
+actual lanes, queue states, shared prefill, decode and explicitly scoped drafter/speculative calls.
+
 NInfer-all runs Thinking Machines' [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 (`Inkling2LoopForConditionalGeneration`; its text component `Inkling2ForCausalLM`), a looped
 mixture-of-experts model of 26.4B parameters with 3.4B active per token (5.4B with its three

@@ -4,11 +4,27 @@
 #include "serve/request_log.h"
 
 #include <nlohmann/json.hpp>
+#include <cuda_runtime_api.h>
 
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 namespace ninfer::serve {
+namespace {
+
+std::string cuda_uuid_string(const cudaUUID_t& uuid) {
+    std::ostringstream out;
+    out << "GPU-" << std::hex << std::setfill('0');
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) { out << '-'; }
+        out << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(uuid.bytes[i]));
+    }
+    return out.str();
+}
+
+} // namespace
 
 LoadCapacity make_load_capacity(std::string model_id, const ninfer::EngineOptions& engine,
                                 const ninfer::MemorySummary& memory) {
@@ -24,6 +40,21 @@ LoadCapacity make_load_capacity(std::string model_id, const ninfer::EngineOption
         engine.max_concurrency + engine.context_cache.device_state_slots.value_or(0);
     capacity.host_state_slots       = memory.host_state_capacity_slots;
     capacity.host_kv_capacity_bytes = memory.host_kv_capacity_bytes;
+    const std::vector<int> devices = engine.devices.empty() ? std::vector<int>{engine.device}
+                                                            : engine.devices;
+    std::vector<GpuDeviceIdentity> identities;
+    identities.reserve(devices.size());
+    for (const int ordinal : devices) {
+        cudaDeviceProp properties{};
+        if (cudaGetDeviceProperties(&properties, ordinal) != cudaSuccess) {
+            (void)cudaGetLastError();
+            identities.clear();
+            break;
+        }
+        identities.push_back(
+            GpuDeviceIdentity{ordinal, cuda_uuid_string(properties.uuid), properties.name});
+    }
+    if (identities.size() == devices.size()) { capacity.gpu_devices = std::move(identities); }
     return capacity;
 }
 
@@ -89,6 +120,11 @@ std::string make_load_report(const LoadCapacity& capacity, const LoadSample& sam
 
 std::string make_stats_report(const LoadCapacity& capacity, const LoadSample& sample) {
     Json report                         = load_report(capacity, sample);
+    report["gpu_devices"]               = Json::array();
+    for (const auto& device : capacity.gpu_devices) {
+        report["gpu_devices"].push_back(
+            Json{{"device", device.device}, {"uuid", device.uuid}, {"name", device.name}});
+    }
     report["object"]                    = "ninfer.stats";
     report["requests"]["peak_admitted"] = sample.peak_admitted_requests;
     const ninfer::RuntimeStats& stats   = sample.stats;

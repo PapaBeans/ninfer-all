@@ -1,5 +1,8 @@
 # Qwen3.8-Flash-Next
 
+The serving core is instrumented for the [native scheduler timeline](scheduler-timeline.md):
+actual lanes, queue states, shared prefill, decode and explicitly scoped speculative rounds.
+
 NInfer runs Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`, 125B text parameters, about 6B
 active per token) from ISTA-DASLab's GSQ-RCO GGUF releases and Unsloth's Dynamic v3.1 ones, converted
 without requantization:

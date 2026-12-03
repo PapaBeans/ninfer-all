@@ -1032,6 +1032,7 @@ private:
 };
 
 Engine::Engine(EngineOptions options) {
+    runtime::validate_scheduler_trace_destination(options.scheduler_trace_jsonl, options.artifact_path);
     // Before the artifact is read: Windows throttles the reads of a process that inherited a low
     // I/O priority (a Task Scheduler task, a service, some IDE terminals).
     if (const auto io = raise_low_io_priority()) {

@@ -194,6 +194,13 @@ void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& r
     }
     GenerationService& service = lease.service();
     const auto cancelled       = [&req] { return client_disconnected(req); };
+    const ninfer::GenerationObservationOptions trace_observation{
+        .phase_timings = true,
+        .trace_context = scheduler_trace_context(req, "http-rerank-" + std::to_string(++request_seq_)),
+    };
+    if (!options_.scheduler_trace_jsonl.empty()) {
+        res.set_header("X-NInfer-Trace-Request-Id", trace_observation.trace_context.request_id);
+    }
     RerankAnswers answers;
     for (std::size_t k = 0; k < kRerankAnswers.size(); ++k) {
         const std::vector<ninfer::TokenId> ids = service.tokenize(kRerankAnswers[k], false);
@@ -226,7 +233,7 @@ void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& r
                 reads.push_back(BranchRead{.request = &judgement, .readout = answers.tokens});
             }
             try {
-                branched.emplace(service.submit_branches(reads, {.phase_timings = true}, cancelled,
+                branched.emplace(service.submit_branches(reads, trace_observation, cancelled,
                                                          judgement_cache));
             } catch (const std::length_error&) {}
         }
@@ -264,7 +271,7 @@ void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& r
                 for (std::size_t index = begin; index < end; ++index) {
                     staged.push_back(
                         service.stage(judgements[index], GenerationConsumerMode::Aggregate,
-                                      {.phase_timings = true}, cancelled, judgement_cache));
+                                      trace_observation, cancelled, judgement_cache));
                 }
                 std::vector<PreparedRequest> batch = service.submit_group(std::move(staged));
                 std::vector<std::shared_ptr<RequestLifecycle>> lifecycles;
@@ -339,7 +346,11 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
             .live_timings =
                 request.response.stream && (llama || request.response.timings_per_token),
             .prompt_progress = request.response.stream && request.response.return_progress,
+            .trace_context = scheduler_trace_context(req, "http-" + std::to_string(req_id)),
         };
+        if (!options_.scheduler_trace_jsonl.empty()) {
+            res.set_header("X-NInfer-Trace-Request-Id", observation.trace_context.request_id);
+        }
         prepared = service->prepare(request.generation,
                                     request.response.stream ? GenerationConsumerMode::Streaming
                                                             : GenerationConsumerMode::Aggregate,

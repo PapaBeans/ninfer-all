@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>NInfer VCR · Scheduler timeline</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23191d21'/%3E%3Cpath d='M8 23V9l16 14V9' stroke='%23dfaa72' stroke-width='3' fill='none'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></span><span>ninfer <strong>VCR</strong></span><span class="brand-divider"></span><span class="subtitle">Scheduler timeline</span></div>
+    <div class="header-actions">
+      <span id="demo-badge" class="badge warning" hidden>SIMULATED CAPTURE</span>
+      <span id="connection" class="connection" role="status"><i></i><span>Connecting</span></span>
+      <a class="button quiet" href="/api/raw" download="ninfer.trace.jsonl" title="Download the retained raw scheduler events">Raw capture</a>
+      <a class="button export" data-testid="export" href="/api/export" download="ninfer.perfetto.json"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v9m-4-4 4 4 4-4M4 13v4h12v-4"/></svg>Export Perfetto</a>
+    </div>
+  </header>
+  <main>
+    <div class="title-row">
+      <div><div class="eyebrow">INFERENCE OBSERVABILITY</div><h1>See what your agents are waiting for.</h1><p>Request state and executed scheduler work, on one clock.</p></div>
+      <div class="capture-field"><label for="capture-select">CAPTURE</label><select id="capture-select" aria-label="Select capture"><option value="">Waiting for capture</option></select></div>
+    </div>
+    <section class="metrics" aria-label="Capture overview">
+      <div class="metric"><span class="metric-label">Occupied lanes</span><div><strong id="metric-active" data-testid="active-count">—</strong><span id="metric-capacity" class="metric-unit"></span></div><span class="metric-foot">Admitted requests at the cursor</span></div>
+      <div class="metric"><span class="metric-label">Queued</span><div><strong id="metric-queued" data-testid="queued-count">—</strong><span id="metric-oldest" class="metric-unit"></span></div><span class="metric-foot">Waiting for admission</span></div>
+      <div class="metric"><span class="metric-label">Scheduler steps</span><div><strong id="metric-steps">—</strong><span id="metric-batch" class="metric-unit"></span></div><span class="metric-foot">In the visible time window</span></div>
+      <div class="metric"><span class="metric-label">Completed</span><div><strong id="metric-completed">—</strong><span id="metric-errors" class="metric-unit"></span></div><span class="metric-foot">Retained requests at the cursor</span></div>
+      <div class="metric"><span class="metric-label">Capture time</span><div><strong id="metric-time">00:00.0</strong></div><span id="metric-events" class="metric-foot">No events received</span></div>
+    </section>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section class="activity-overview" aria-label="Queue and lanes at the viewed cursor">
+      <div class="overview-column"><div class="section-heading"><h2>Waiting for admission <span id="queue-size" class="small-count">0</span></h2><span id="overview-cursor" class="section-caption">At the cursor</span></div><div id="queue-list" class="queue-list"><p class="muted-message">Waiting for capture.</p></div></div>
+      <div class="overview-column"><div class="section-heading"><h2>Actual lanes</h2><span class="section-caption" title="Resident sequence slots. A ready request may occupy a lane without executing.">Occupancy ≠ execution</span></div><div id="lane-cards" class="lane-cards"><p class="muted-message">Lane capacity appears when the engine is recorded.</p></div></div>
+    </section>
+    <section class="workspace" aria-label="Scheduler inspector">
+      <div id="timeline-panel" class="timeline-panel">
+        <div class="toolbar">
+          <div class="segmented" role="group" aria-label="Track grouping"><button id="view-agents" class="selected" aria-pressed="true">Agents / requests</button><button id="view-lanes" aria-pressed="false">Lanes</button></div>
+          <label class="search"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg><input id="filter" type="search" placeholder="Filter agent, request, session…" aria-label="Filter requests"></label>
+          <div class="playback"><button id="pause-button" data-testid="pause" title="Pause or follow the timeline (Space)"><svg id="pause-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5v10M13 5v10"/></svg><span>Pause</span></button><button id="live-button" class="live selected" data-testid="live" aria-pressed="true"><i></i>Live</button></div>
+        </div>
+        <div class="timebar">
+          <div class="window-controls"><label for="window-select">WINDOW</label><select id="window-select" aria-label="Visible time window"><option value="1000000">1 second</option><option value="5000000">5 seconds</option><option value="15000000" selected>15 seconds</option><option value="60000000">60 seconds</option><option value="all">All retained</option></select><button id="zoom-in" class="icon-button" title="Zoom in (+)" aria-label="Zoom in">+</button><button id="zoom-out" class="icon-button" title="Zoom out (-)" aria-label="Zoom out">−</button></div>
+          <span id="window-label" class="time-range">0.000 s — 15.000 s</span>
+          <span id="mode-label" class="mode-label">Following live</span>
+        </div>
+        <div id="timeline-scroll" class="timeline-scroll">
+          <div id="timeline-space"><canvas id="timeline" data-testid="timeline" tabindex="0" role="img" aria-label="Interactive scheduler timeline. Use the request selector to inspect a request without using the chart."></canvas></div>
+          <div id="empty-state" class="empty-state"><div class="empty-art" aria-hidden="true"><i></i><i></i><i></i><i></i></div><h2>Ready when your engine is.</h2><p id="empty-message">Waiting for native scheduler events. Start a traced ninfer server to see agents, queues, and execution here.</p><div class="setup-help"><p>Add this to your patched server command:</p><code>--scheduler-trace-jsonl scheduler.jsonl</code><p>Or try a live simulation without a GPU:</p><code>python tools/vcr/ninfer-vcr.py demo --open</code></div><span>Local capture · No external services</span></div>
+        </div>
+        <div class="navigation"><span id="history-start">0.000 s</span><input id="time-scrubber" type="range" min="0" max="1000" value="1000" aria-label="Navigate capture time" disabled><span id="history-end">0.000 s</span></div>
+        <div class="legend"><span><i class="swatch queued"></i>Queued</span><span><i class="swatch ready"></i>Ready / waiting</span><span><i class="swatch prefill"></i>Prefill</span><span><i class="swatch decode"></i>Decode</span><span><i class="swatch draft"></i>Draft</span><span><i class="swatch control"></i>Control</span><span><i class="swatch materialize"></i>Materialize</span><span><i class="swatch error"></i>Error / loss</span><span class="legend-note">Solid bars show recorded execution.</span></div>
+      </div>
+      <aside class="details-panel" aria-label="Selected event details">
+        <div class="details-header"><span class="eyebrow">INSPECTOR</span><button id="clear-selection" class="icon-button" title="Clear selection" aria-label="Clear selection">×</button></div>
+        <label class="request-picker" for="request-select">Inspect request<select id="request-select" data-testid="request-select"><option value="">Select a request…</option></select></label>
+        <div id="details" data-testid="details"><div class="details-empty"><div class="crosshair" aria-hidden="true">+</div><h2>Every wait has a context.</h2><p>Select a bar or request to inspect its state, execution time, lane, and batch membership.</p><div class="key-hints"><kbd>Space</kbd><span>Pause / resume</span><kbd>+ / −</kbd><span>Zoom timeline</span><kbd>Drag</kbd><span>Pan when paused</span></div></div></div>
+        <div class="fidelity-note"><span>HOW TO READ THIS</span><p>A ready request can occupy a lane while another request runs. The engine track shows executed scheduler calls, including host work and waits. It is not a CUDA kernel profiler.</p></div>
+      </aside>
+    </section>
+    <section class="requests-panel" aria-label="Retained requests">
+      <div class="requests-heading"><div><h2>Requests <span id="request-count" class="small-count">0</span></h2><p>Search with the filter above. Durations stop at the viewed cursor; token counts are the latest recorded values.</p></div><div class="request-controls"><label for="request-sort">Sort<select id="request-sort"><option value="recent">Newest first</option><option value="queue">Longest queue time</option><option value="duration">Longest observed lifetime</option><option value="agent">Agent name</option></select></label><label class="check-label"><input id="active-only" type="checkbox">Active at cursor</label></div></div>
+      <div class="request-table-scroll"><table class="request-table"><thead><tr><th scope="col">Agent / request</th><th scope="col">State</th><th scope="col">Lane</th><th scope="col">Queue observed</th><th scope="col">Lifetime observed</th><th scope="col">Latest tokens <span title="Prompt / generated, from the latest request-state observation. Unavailable values are shown as a dash.">ⓘ</span></th><th scope="col"><span class="visually-hidden">Inspect</span></th></tr></thead><tbody id="request-rows"></tbody></table><p id="request-empty" class="muted-message">Requests appear as the capture arrives.</p></div><div id="request-limit" class="table-note"></div>
+    </section>
+    <details id="gpu-panel" class="gpu-panel" open>
+      <summary><span>GPU telemetry</span><span id="gpu-source" class="badge">Checking</span><span id="gpu-context" class="section-caption">Current host · separate from this recording</span></summary>
+      <div class="gpu-content"><p id="gpu-status" class="gpu-status" role="status">Checking the optional telemetry collector…</p><div id="gpu-cards" class="gpu-cards"></div><p class="telemetry-footnote">Board-wide samples cannot identify an agent, lane, or scheduler phase. History gaps remain gaps. Raw and Perfetto exports contain scheduler events; these live GPU readings are separate.</p></div>
+    </details>
+    <details class="glossary"><summary>How to interpret the measurements</summary><dl><dt>Lane</dt><dd>A resident NInfer sequence/resource slot. It is not a CUDA stream.</dd><dt>Ready state</dt><dd>A request is eligible or waiting. Solid timeline bars identify the recorded work that actually ran.</dd><dt>Phase totals</dt><dd>Exact host-observed calls for one request. State time overlaps work time, so those totals must not be added together.</dd><dt>Queue time</dt><dd>Time observed in the native admission queue. Tokenization and client-side tool waits are outside the capture.</dd><dt>Partial history</dt><dd>A missing start, checkpoint carry-in, or event-loss gap makes totals partial. Unknown time is never assigned to a phase.</dd><dt>GPU readings</dt><dd>Current host telemetry, independently sampled. A dash means unavailable, not zero. Simulated values are labeled.</dd></dl></details>
+    <footer><div><span class="footer-dot"></span><span id="source-label">Connecting to local capture…</span></div><span id="footer-status">Native scheduler events · Microsecond clock</span></footer>
+  </main>
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

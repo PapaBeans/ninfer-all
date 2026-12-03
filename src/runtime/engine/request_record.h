@@ -226,6 +226,12 @@ struct RequestRecord {
     std::optional<LaneId> lane;
     std::optional<SequenceHandle> sequence;
     std::atomic<bool> cancelled{false};
+    // Trace bookkeeping only; worker-owned after the submission event.
+    std::uint8_t trace_state = 255;
+    std::int32_t trace_lane = -1;
+    bool trace_terminal = false;
+    std::uint64_t trace_epoch = 0;
+    bool trace_grammar_wait = false;
     EngineRequestState model_state        = EngineRequestState::Waiting;
     bool capture_pending                  = false;
     // A Device KV lease that stayed short after retained-cache reclaim was reported once.

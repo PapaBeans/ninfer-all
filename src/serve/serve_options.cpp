@@ -732,6 +732,7 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "LOGGING\n"
            "  --request-log-jsonl FILE      append full-precision server and request records\n"
+           "  --scheduler-trace-jsonl FILE  append native scheduler events for the live VCR viewer\n"
            "  --request-log-max-mib N       rotate the request log at N MiB (default 0: one\n"
            "                                unbounded file)\n"
            "  --request-log-keep N          rotated request logs kept (default 4)\n"
@@ -1304,6 +1305,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 parse_nonnegative_int(require_value("--max-cache-markers-per-request"),
                                       "max-cache-markers-per-request"));
             context_capacity_explicit = true;
+            continue;
+        }
+        if (arg == "--scheduler-trace-jsonl") {
+            options.scheduler_trace_jsonl = require_value("--scheduler-trace-jsonl");
+            if (options.scheduler_trace_jsonl.empty()) {
+                throw std::invalid_argument("--scheduler-trace-jsonl must not be empty");
+            }
             continue;
         }
         if (arg == "--request-log-jsonl") {
@@ -2095,6 +2103,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                              options.tensor_parallel);
     product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
                                             options.tensor_parallel);
+    if (!options.scheduler_trace_jsonl.empty() && !options.request_log_jsonl.empty()) {
+        std::error_code same_file_error;
+        const bool same_file = std::filesystem::equivalent(
+            options.scheduler_trace_jsonl, options.request_log_jsonl, same_file_error);
+        if (same_file || std::filesystem::weakly_canonical(
+                             std::filesystem::absolute(options.scheduler_trace_jsonl)) ==
+                             std::filesystem::weakly_canonical(
+                                 std::filesystem::absolute(options.request_log_jsonl))) {
+            throw product::OptionConflict({"scheduler-trace-jsonl", "request-log-jsonl"},
+                                          "scheduler trace and request log must use different files");
+        }
+    }
     if (options.request_log_max_mib != 0 && options.request_log_jsonl.empty()) {
         throw product::OptionConflict({"request-log-max-mib", "request-log-jsonl"},
                                       "--request-log-max-mib requires --request-log-jsonl");

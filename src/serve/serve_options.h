@@ -49,6 +49,8 @@ struct ServeOptions {
     std::string admin_token;
     std::optional<std::string> model_id_override; // unset => artifact metadata.name
     std::string request_log_jsonl;                // empty => structured request logging disabled
+    // --scheduler-trace-jsonl: native scheduler events for tools/vcr (off by default).
+    std::string scheduler_trace_jsonl;
     // --request-log-max-mib: rotate the request log at this size (0 keeps one unbounded file),
     // keeping --request-log-keep rotated copies.
     std::uint32_t request_log_max_mib  = 0;

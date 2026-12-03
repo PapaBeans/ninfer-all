@@ -49,7 +49,11 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             .phase_timings   = true,
             .live_timings    = request.stream && request.timings_per_token,
             .prompt_progress = request.stream && request.return_progress,
+            .trace_context   = scheduler_trace_context(req, "http-" + std::to_string(req_id)),
         };
+        if (!options_.scheduler_trace_jsonl.empty()) {
+            res.set_header("X-NInfer-Trace-Request-Id", observation.trace_context.request_id);
+        }
         prepared = service->prepare(request.generation,
                                     request.stream ? GenerationConsumerMode::Streaming
                                                    : GenerationConsumerMode::Aggregate,

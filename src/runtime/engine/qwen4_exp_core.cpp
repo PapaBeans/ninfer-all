@@ -1,4 +1,5 @@
 #include "runtime/engine/qwen4_exp_core.h"
+#include "runtime/engine/scheduler_trace.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -616,6 +617,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
 
 struct Qwen4ExpCore::Request {
     std::uint64_t id = 0;
+    // Worker-owned trace bookkeeping after publication of the queue event.
+    std::uint8_t trace_state = 255;
+    std::int32_t trace_lane = -1;
+    bool trace_terminal = false;
+    std::uint64_t trace_epoch = 0;
     models::qwen3_5::PreparedPrompt prompt;
     std::vector<TokenId> prompt_tokens;
     models::qwen3_5::OutputSession output;
@@ -764,6 +770,7 @@ struct Qwen4ExpCore::Impl {
 
     Qwen4ExpInstance& instance;
     DeviceContext& device;
+    runtime::SchedulerTrace trace;
     const std::uint32_t max_context;
     const std::size_t max_outstanding;
     const std::chrono::milliseconds pending_timeout;
@@ -857,7 +864,9 @@ struct Qwen4ExpCore::Impl {
     std::thread worker;
 
     Impl(Qwen4ExpInstance& i, DeviceContext& d, const EngineOptions& options)
-        : instance(i), device(d), max_context(options.max_context),
+        : instance(i), device(d),
+          trace(options.scheduler_trace_jsonl, "qwen4_exp", options.max_concurrency),
+          max_context(options.max_context),
           max_outstanding(std::size_t(options.max_concurrency) + options.max_pending_requests),
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
@@ -1071,12 +1080,56 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
+    void trace_request(const std::shared_ptr<Request>& request, runtime::TraceState state,
+                       std::int32_t lane = -2,
+                       std::optional<std::uint32_t> generated = std::nullopt) noexcept {
+        if (!trace.enabled() || request->trace_terminal) { return; }
+        const bool terminal = state == runtime::TraceState::Completed ||
+                              state == runtime::TraceState::Cancelled ||
+                              state == runtime::TraceState::Error;
+        if (lane == -2) {
+            lane = request->admitted == Clock::time_point{} ? -1
+                    : static_cast<std::int32_t>(request->slot);
+        }
+        const auto code = static_cast<std::uint8_t>(state);
+        const auto epoch = trace.dropped();
+        if (request->trace_state == code && request->trace_lane == lane && !terminal &&
+            request->trace_epoch == epoch) { return; }
+        request->trace_epoch = epoch;
+        request->trace_state = code;
+        request->trace_lane = lane;
+        request->trace_terminal = terminal;
+        trace.state(request->id, state, lane, request->observation.trace_context,
+                    request->prompt_summary.prompt_tokens,
+                    generated.value_or(static_cast<std::uint32_t>(request->generated.size())),
+                    request->reused);
+    }
+
+    void trace_active(const std::shared_ptr<Request>& request) noexcept {
+        if (!trace.enabled() || !request) { return; }
+        trace_request(request, request->awaiting_sample ? runtime::TraceState::GrammarWait
+            : !request->decoding ? runtime::TraceState::PrefillReady
+            : request->feed.size() > 1 ? runtime::TraceState::ControlReady
+                                      : runtime::TraceState::DecodeReady);
+    }
+
+    [[nodiscard]] std::array<runtime::TraceMember, kMaximumConcurrency>
+    trace_members(const std::vector<std::shared_ptr<Request>>& requests) const noexcept {
+        std::array<runtime::TraceMember, kMaximumConcurrency> members{};
+        if (!trace.enabled()) { return members; }
+        for (std::size_t i = 0; i < requests.size() && i < members.size(); ++i) {
+            members[i] = {requests[i]->id, static_cast<std::int32_t>(requests[i]->slot)};
+        }
+        return members;
+    }
+
     void complete(const std::shared_ptr<Request>& request, std::exception_ptr error) {
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
                 request->error         = std::move(error);
                 request->response_done = true;
+                trace_request(request, runtime::scheduler_trace_error_state(request->error));
             }
         }
         request->cv.notify_all();
@@ -1090,6 +1143,10 @@ struct Qwen4ExpCore::Impl {
             if (!request->response_done) {
                 request->result        = std::move(result);
                 request->response_done = true;
+                trace_request(request,
+                    request->result.finish_reason == FinishReason::Cancelled
+                        ? runtime::TraceState::Cancelled : runtime::TraceState::Completed,
+                    -2, static_cast<std::uint32_t>(request->result.generated_token_ids.size()));
             }
         }
         request->cv.notify_all();
@@ -1242,6 +1299,7 @@ struct Qwen4ExpCore::Impl {
         std::uint32_t running = 0, prefilling = 0, decoding = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
+            trace_active(slot.request);
             ++running;
             ++(slot.request->decoding ? decoding : prefilling);
         }
@@ -1253,6 +1311,10 @@ struct Qwen4ExpCore::Impl {
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
         stats.device_kv_occupied_tokens = kv_tokens;
+        if (trace.enabled()) {
+            for (const auto& request : pending) { trace_request(request, runtime::TraceState::Queued, -1); }
+        }
+        trace.counters(stats.waiting_requests, running, prefilling, decoding, kv_tokens);
         stats.ngram_table           = ngram;
         stats.experts               = experts;
     }
@@ -1596,6 +1658,10 @@ struct Qwen4ExpCore::Impl {
     }
 
     void begin(const std::shared_ptr<Request>& request, std::uint32_t s) {
+        trace_request(request, runtime::TraceState::Materializing, static_cast<std::int32_t>(s));
+        const runtime::TraceMember trace_member{request->id, static_cast<std::int32_t>(s)};
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Materialize,
+                                               std::span(&trace_member, 1));
         Request& r          = *request;
         Slot& slot          = slots[s];
         auto& executor      = *instance.executor;
@@ -1695,6 +1761,8 @@ struct Qwen4ExpCore::Impl {
             }
             r.cv.notify_all();
         }
+        trace_step.finish();
+        trace_active(request);
     }
 
     // Whether `a` runs the next prefill step before `b`. A media prompt that has begun goes on
@@ -2226,6 +2294,9 @@ struct Qwen4ExpCore::Impl {
 
     // Runs the request's prompt step alone.
     void feed_prompt(const std::shared_ptr<Request>& request, PromptStep step) {
+        const runtime::TraceMember trace_member{request->id, static_cast<std::int32_t>(request->slot)};
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Prefill,
+                                               std::span(&trace_member, 1));
         Request& r          = *request;
         Slot& slot          = slots[r.slot];
         auto& executor      = *instance.executor;
@@ -2248,6 +2319,7 @@ struct Qwen4ExpCore::Impl {
             executor.forward(r.slot, prompt.subspan(r.prefilled, n),
                              r.prefilled + n < prompt_n ? 0 : 1, next, cut);
         }
+        trace_step.finish(n);
         end_prefill(request, n, 0, 1, step.cut);
     }
 
@@ -2341,12 +2413,22 @@ struct Qwen4ExpCore::Impl {
                                                      executor.prompt_step(),
                                                      last.prompt_tokens.size() - last_end));
         try {
+            std::array<runtime::TraceMember, kMaximumConcurrency> trace_membership{};
+            if (trace.enabled()) {
+                for (std::size_t i = 0; i < packed.size(); ++i) {
+                    trace_membership[i] = {packed[i].request->id,
+                        static_cast<std::int32_t>(packed[i].request->slot)};
+                }
+            }
+            runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Prefill,
+                std::span(trace_membership.data(), packed.size()));
             std::vector<SpanShare> shares;
             for (const Packed& p : packed) {
                 shares.push_back({p.request.get(), p.request->prefilled, p.tokens});
             }
             const SpanSharesScope scope(span_shares, std::move(shares));
             executor.forward_pieces(pieces, next);
+            trace_step.finish(total);
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             for (std::size_t i = 1; i < packed.size(); ++i) { fail(packed[i].request, error); }
@@ -2365,6 +2447,9 @@ struct Qwen4ExpCore::Impl {
     // prompt's end when the branch begins, and once they are in, its first token read. When the
     // last branch is read, the request publishes the first branch's token and finishes.
     void branch_step(const std::shared_ptr<Request>& request) {
+        const runtime::TraceMember trace_member{request->id, static_cast<std::int32_t>(request->slot)};
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Prefill,
+            std::span(&trace_member, 1), runtime::TraceScope::Round);
         Request& r                        = *request;
         Slot& slot                        = slots[r.slot];
         auto& executor                    = *instance.executor;
@@ -2970,7 +3055,12 @@ struct Qwen4ExpCore::Impl {
             Request& r = *request;
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (r.constrained && !r.mask) { schedule_mask(r); }
-            executor.forward(r.slot, r.feed, 1);
+            {
+                const runtime::TraceMember member{r.id, static_cast<std::int32_t>(r.slot)};
+                runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Control,
+                                                        std::span(&member, 1));
+                executor.forward(r.slot, r.feed, 1);
+            }
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -3058,6 +3148,9 @@ struct Qwen4ExpCore::Impl {
     // once. A grammar row whose mask is still being computed keeps its logits for later; the step
     // itself does not wait for the mask.
     void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
+        const auto members = trace_members(batch);
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Decode,
+            std::span(members.data(), batch.size()));
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
         std::vector<TokenId> tokens;
@@ -3119,6 +3212,9 @@ struct Qwen4ExpCore::Impl {
     // follows the target's distribution), the output policy takes what it accepts of the run, and
     // the executor commits the tokens fed up to the last of them.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch) {
+        const auto members = trace_members(batch);
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Decode,
+            std::span(members.data(), batch.size()), runtime::TraceScope::Round);
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -3906,6 +4002,7 @@ std::vector<Qwen4ExpCore::Submission> Qwen4ExpCore::submit_group(std::vector<Gro
         for (const auto& request : requests) {
             request->id = impl_->next_id++;
             impl_->pending.push_back(request);
+            impl_->trace_request(request, runtime::TraceState::Queued, -1);
         }
     }
     impl_->queue_cv.notify_one();

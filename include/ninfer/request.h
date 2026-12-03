@@ -692,10 +692,20 @@ enum class OutputConsumerMode : std::uint8_t {
 // Observation affects only request publication. It never changes model execution, output
 // semantics, scheduling, or cache selection. Live observations require a Streaming consumer;
 // phase timings may also be retained for an Aggregate terminal response.
+// Optional scheduler-trace labels. These never affect scheduling, sampling or cache identity.
+// They describe the caller; the trace also carries a separately namespaced Engine request id.
+struct SchedulerTraceContext {
+    std::string request_id;
+    std::string agent_id;
+    std::string session_id;
+    std::string parent_agent_id;
+};
+
 struct GenerationObservationOptions {
     bool phase_timings   = false;
     bool live_timings    = false;
     bool prompt_progress = false;
+    SchedulerTraceContext trace_context;
 };
 
 class CancellationView {

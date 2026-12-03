@@ -30,6 +30,7 @@ configure_file(engine/device_profiles_builtin.cpp.in
                ${CMAKE_CURRENT_BINARY_DIR}/engine/device_profiles_builtin.cpp @ONLY)
 
 add_library(ninfer_runtime_support STATIC
+  engine/scheduler_trace.cpp
   engine/admission_policy.cpp
   engine/context_cache/context_cost.cpp
   engine/context_cache/context_cost_defaults.cpp

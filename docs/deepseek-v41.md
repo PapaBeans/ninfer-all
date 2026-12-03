@@ -1,5 +1,8 @@
 # DeepSeek-V4.1-Flash
 
+The serving core is instrumented for the [native scheduler timeline](scheduler-timeline.md):
+actual lanes, queue states, shared prefill, decode and explicitly scoped drafter/speculative calls.
+
 NInfer runs DeepSeek's [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
 (`DeepseekV41ForCausalLM`) from IST Austria's
 [GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) (IQ1_M)

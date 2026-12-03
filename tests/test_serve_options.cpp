@@ -619,6 +619,25 @@ int main() {
     // Every one of these parses without error whether or not the service carries it to the Engine,
     // so the mapping from parsed options to Engine options is what has to be checked.
     const ninfer::EngineOptions default_engine = make_engine_options(defaults);
+    failures += check(default_engine.scheduler_trace_jsonl.empty(),
+                      "scheduler tracing must be disabled by default");
+    const auto traced = parse({"ninfer-serve", "model.ninfer", "--scheduler-trace-jsonl", "trace.jsonl"});
+    failures += check(traced.scheduler_trace_jsonl == "trace.jsonl" &&
+                          make_engine_options(traced).scheduler_trace_jsonl == "trace.jsonl",
+                      "scheduler trace path did not reach Engine options");
+    bool empty_trace_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--scheduler-trace-jsonl", ""});
+    } catch (const std::invalid_argument&) { empty_trace_rejected = true; }
+    failures += check(empty_trace_rejected &&
+                          serve_usage_text("ninfer-serve").find("--scheduler-trace-jsonl") != std::string::npos,
+                      "scheduler trace option accepted an empty path or is missing from help");
+    bool mixed_log_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--scheduler-trace-jsonl", "trace.jsonl",
+                     "--request-log-jsonl", "./trace.jsonl"});
+    } catch (const std::invalid_argument&) { mixed_log_rejected = true; }
+    failures += check(mixed_log_rejected, "two incompatible trace formats accepted the same log file");
     failures += check(!default_engine.prefill_cublas && default_engine.prefill_cublas_projections &&
                           default_engine.speculative.lookup_ngram == 0,
                       "the cuBLAS prefill route or context lookup is on by default in serving");

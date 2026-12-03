@@ -17,6 +17,11 @@
 
 namespace ninfer::serve {
 
+// Optional correlation labels. They never affect execution, scheduling or sampling.
+// The recorder bounds and copies them; no prompt or output content is recorded.
+[[nodiscard]] SchedulerTraceContext scheduler_trace_context(const httplib::Request& request,
+                                                            std::string_view fallback_id);
+
 [[nodiscard]] NgramSessionHints resolve_ngram_session(const httplib::Request& request,
                                                       const RequestJson& body,
                                                       const ServeOptions& options);

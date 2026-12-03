@@ -1,5 +1,9 @@
 # NInfer CLI
 
+For concurrent server execution, `ninfer-serve --scheduler-trace-jsonl FILE` enables the
+[native scheduler timeline](scheduler-timeline.md), its local viewer and Perfetto export.
+This is a serving option; the single-request `ninfer` CLI below keeps its existing options.
+
 `build/apps/ninfer` (the Docker image's `ninfer` command) runs one request against one v3
 `.ninfer` artifact. Build NInfer or pull the image, and download an artifact, as the
 [project README](../README.md) describes before following this guide.

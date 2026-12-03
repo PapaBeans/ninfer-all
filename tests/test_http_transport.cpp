@@ -28,6 +28,23 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
+int test_scheduler_trace_identity() {
+    httplib::Request request;
+    auto context = ninfer::serve::scheduler_trace_context(request, "http-42");
+    int failures = check(context.request_id == "http-42" && context.agent_id.empty() &&
+                             context.session_id.empty() && context.parent_agent_id.empty(),
+                         "trace identity fallback changed or invented agent metadata");
+    request.headers.emplace("x-ninfer-request-id", "turn-7");
+    request.headers.emplace("X-NInfer-Agent-Id", "researcher");
+    request.headers.emplace("X-NInfer-Session-Id", "project-A");
+    request.headers.emplace("X-NInfer-Parent-Agent-Id", "orchestrator");
+    context = ninfer::serve::scheduler_trace_context(request, "unused");
+    failures += check(context.request_id == "turn-7" && context.agent_id == "researcher" &&
+                          context.session_id == "project-A" && context.parent_agent_id == "orchestrator",
+                      "trace correlation headers did not survive the HTTP boundary");
+    return failures;
+}
+
 int test_sse_transport() {
     using namespace std::chrono_literals;
     int failures = 0;
@@ -414,7 +431,7 @@ int test_successor_binds_over_time_wait() {
 } // namespace
 
 int main() {
-    int failures = test_ngram_identity() + test_ngram_generation() + test_sse_transport() +
+    int failures = test_scheduler_trace_identity() + test_ngram_identity() + test_ngram_generation() + test_sse_transport() +
                    test_sse_response_headers() + test_prompt_json_member_order();
 #if defined(__linux__) || defined(_WIN32)
     failures += test_inherited_socket_liveness();

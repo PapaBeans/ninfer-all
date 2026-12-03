@@ -124,6 +124,7 @@ struct GenerationTimingObservation;
 class OutputSink;
 enum class OutputConsumerMode : std::uint8_t;
 struct GenerationObservationOptions;
+struct SchedulerTraceContext;
 class CancellationView;
 struct PreparationControl;
 struct GenerationResult;

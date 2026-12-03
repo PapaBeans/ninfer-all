@@ -1,4 +1,5 @@
 #include "runtime/engine/inkling2_core.h"
+#include "runtime/engine/scheduler_trace.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -558,6 +559,11 @@ static std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
 
 struct Inkling2Core::Request {
     std::uint64_t id = 0;
+    // Worker-owned trace bookkeeping after publication of the queue event.
+    std::uint8_t trace_state = 255;
+    std::int32_t trace_lane = -1;
+    bool trace_terminal = false;
+    std::uint64_t trace_epoch = 0;
     models::qwen3_5::PreparedPrompt prompt;
     std::vector<TokenId> prompt_tokens;
     models::qwen3_5::OutputSession output;
@@ -693,6 +699,7 @@ struct Inkling2Core::Impl {
 
     Inkling2Instance& instance;
     DeviceContext& device;
+    runtime::SchedulerTrace trace;
     const std::uint32_t max_context;
     const KvCacheStorage kv_cache; // the storage (mxfp8, rk8v4, rk4v4, or bf16 / fp16 naming F16)
     const std::size_t max_outstanding;
@@ -789,7 +796,9 @@ struct Inkling2Core::Impl {
     std::thread worker;
 
     Impl(Inkling2Instance& i, DeviceContext& d, const EngineOptions& options)
-        : instance(i), device(d), max_context(options.max_context), kv_cache(options.kv_cache),
+        : instance(i), device(d),
+          trace(options.scheduler_trace_jsonl, "inkling2", options.max_concurrency),
+          max_context(options.max_context), kv_cache(options.kv_cache),
           max_outstanding(std::size_t(options.max_concurrency) + options.max_pending_requests),
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
@@ -1075,12 +1084,56 @@ struct Inkling2Core::Impl {
         }
     }
 
+    void trace_request(const std::shared_ptr<Request>& request, runtime::TraceState state,
+                       std::int32_t lane = -2,
+                       std::optional<std::uint32_t> generated = std::nullopt) noexcept {
+        if (!trace.enabled() || request->trace_terminal) { return; }
+        const bool terminal = state == runtime::TraceState::Completed ||
+                              state == runtime::TraceState::Cancelled ||
+                              state == runtime::TraceState::Error;
+        if (lane == -2) {
+            lane = request->admitted == Clock::time_point{} ? -1
+                    : static_cast<std::int32_t>(request->slot);
+        }
+        const auto code = static_cast<std::uint8_t>(state);
+        const auto epoch = trace.dropped();
+        if (request->trace_state == code && request->trace_lane == lane && !terminal &&
+            request->trace_epoch == epoch) { return; }
+        request->trace_epoch = epoch;
+        request->trace_state = code;
+        request->trace_lane = lane;
+        request->trace_terminal = terminal;
+        trace.state(request->id, state, lane, request->observation.trace_context,
+                    request->prompt_summary.prompt_tokens,
+                    generated.value_or(static_cast<std::uint32_t>(request->generated.size())),
+                    request->reused);
+    }
+
+    void trace_active(const std::shared_ptr<Request>& request) noexcept {
+        if (!trace.enabled() || !request) { return; }
+        trace_request(request, request->awaiting_sample ? runtime::TraceState::GrammarWait
+            : !request->decoding ? runtime::TraceState::PrefillReady
+            : request->feed.size() > 1 ? runtime::TraceState::ControlReady
+                                      : runtime::TraceState::DecodeReady);
+    }
+
+    [[nodiscard]] std::array<runtime::TraceMember, kMaximumConcurrency>
+    trace_members(const std::vector<std::shared_ptr<Request>>& requests) const noexcept {
+        std::array<runtime::TraceMember, kMaximumConcurrency> members{};
+        if (!trace.enabled()) { return members; }
+        for (std::size_t i = 0; i < requests.size() && i < members.size(); ++i) {
+            members[i] = {requests[i]->id, static_cast<std::int32_t>(requests[i]->slot)};
+        }
+        return members;
+    }
+
     void complete(const std::shared_ptr<Request>& request, std::exception_ptr error) {
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
                 request->error         = std::move(error);
                 request->response_done = true;
+                trace_request(request, runtime::scheduler_trace_error_state(request->error));
             }
         }
         request->cv.notify_all();
@@ -1094,6 +1147,10 @@ struct Inkling2Core::Impl {
             if (!request->response_done) {
                 request->result        = std::move(result);
                 request->response_done = true;
+                trace_request(request,
+                    request->result.finish_reason == FinishReason::Cancelled
+                        ? runtime::TraceState::Cancelled : runtime::TraceState::Completed,
+                    -2, static_cast<std::uint32_t>(request->result.generated_token_ids.size()));
             }
         }
         request->cv.notify_all();
@@ -1179,6 +1236,7 @@ struct Inkling2Core::Impl {
         std::uint32_t running = 0, prefilling = 0, decoding = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
+            trace_active(slot.request);
             ++running;
             ++(slot.request->decoding ? decoding : prefilling);
         }
@@ -1190,6 +1248,10 @@ struct Inkling2Core::Impl {
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
         stats.device_kv_occupied_tokens = kv_tokens;
+        if (trace.enabled()) {
+            for (const auto& request : pending) { trace_request(request, runtime::TraceState::Queued, -1); }
+        }
+        trace.counters(stats.waiting_requests, running, prefilling, decoding, kv_tokens);
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -1532,6 +1594,10 @@ struct Inkling2Core::Impl {
     }
 
     void begin(const std::shared_ptr<Request>& request, std::uint32_t s) {
+        trace_request(request, runtime::TraceState::Materializing, static_cast<std::int32_t>(s));
+        const runtime::TraceMember trace_member{request->id, static_cast<std::int32_t>(s)};
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Materialize,
+                                               std::span(&trace_member, 1));
         Request& r          = *request;
         Slot& slot          = slots[s];
         auto& executor      = *instance.executor;
@@ -1636,6 +1702,8 @@ struct Inkling2Core::Impl {
             }
             r.cv.notify_all();
         }
+        trace_step.finish();
+        trace_active(request);
     }
 
     // The shortest remaining prompt first, so a short or cached request is not held behind a
@@ -2025,6 +2093,9 @@ struct Inkling2Core::Impl {
 
     // Runs the request's next `n` prompt tokens alone, then ends the step.
     void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n) {
+        const runtime::TraceMember trace_member{request->id, static_cast<std::int32_t>(request->slot)};
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Prefill,
+                                               std::span(&trace_member, 1));
         Request& r          = *request;
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
@@ -2044,6 +2115,7 @@ struct Inkling2Core::Impl {
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
+        trace_step.finish(n);
         end_prefill(request, n, 0, 1, lengths);
     }
 
@@ -2138,7 +2210,17 @@ struct Inkling2Core::Impl {
             columns.push_back(ends ? rows++ : 0);
         }
         try {
+            std::array<runtime::TraceMember, kMaximumConcurrency> trace_membership{};
+            if (trace.enabled()) {
+                for (std::size_t i = 0; i < packed.size(); ++i) {
+                    trace_membership[i] = {packed[i].request->id,
+                        static_cast<std::int32_t>(packed[i].request->slot)};
+                }
+            }
+            runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Prefill,
+                std::span(trace_membership.data(), packed.size()));
             executor.forward_pieces(pieces);
+            trace_step.finish(total);
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             for (std::size_t i = 1; i < packed.size(); ++i) { fail(packed[i].request, error); }
@@ -2254,6 +2336,9 @@ struct Inkling2Core::Impl {
     // prompt's end when the branch begins, and once they are in, its first token read. When the
     // last branch is read, the request publishes the first branch's token and finishes.
     void branch_step(const std::shared_ptr<Request>& request) {
+        const runtime::TraceMember trace_member{request->id, static_cast<std::int32_t>(request->slot)};
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Prefill,
+            std::span(&trace_member, 1), runtime::TraceScope::Round);
         Request& r                        = *request;
         Slot& slot                        = slots[r.slot];
         auto& executor                    = *instance.executor;
@@ -2697,6 +2782,9 @@ struct Inkling2Core::Impl {
     // first draft at or below the floor.
     std::vector<std::vector<TokenId>> drafter_proposals(
         const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps) {
+        const auto members = trace_members(rows);
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Draft,
+            std::span(members.data(), rows.size()), runtime::TraceScope::Round);
         if (block_drafts != 0) { steps = std::min(steps, block_drafts); }
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
@@ -2838,7 +2926,12 @@ struct Inkling2Core::Impl {
         for (const auto& request : alone) {
             Request& r = *request;
             if (r.constrained && !r.mask) { schedule_mask(r); }
-            instance.executor->forward(r.slot, r.feed, 1);
+            {
+                const runtime::TraceMember member{r.id, static_cast<std::int32_t>(r.slot)};
+                runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Control,
+                                                        std::span(&member, 1));
+                instance.executor->forward(r.slot, r.feed, 1);
+            }
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -2926,6 +3019,9 @@ struct Inkling2Core::Impl {
     }
 
     void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
+        const auto members = trace_members(batch);
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Decode,
+            std::span(members.data(), batch.size()));
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
         std::vector<TokenId> tokens;
@@ -2990,6 +3086,9 @@ struct Inkling2Core::Impl {
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
                            const std::vector<char>& looked_up) {
+        const auto members = trace_members(batch);
+        runtime::SchedulerTraceStep trace_step(trace, runtime::TracePhase::Decode,
+            std::span(members.data(), batch.size()), runtime::TraceScope::Round);
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -3663,6 +3762,7 @@ std::vector<Inkling2Core::Submission> Inkling2Core::submit_group(std::vector<Gro
         for (const auto& request : requests) {
             request->id = impl_->next_id++;
             impl_->pending.push_back(request);
+            impl_->trace_request(request, runtime::TraceState::Queued, -1);
         }
     }
     impl_->queue_cv.notify_one();

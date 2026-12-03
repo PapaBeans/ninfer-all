@@ -6,6 +6,9 @@ spelling and defaults.
 
 ## User guides
 
+For live per-agent and actual-lane execution visibility, see the
+[native scheduler timeline](scheduler-timeline.md).
+
 | Document | Purpose |
 |---|---|
 | [Linux build](build-linux.md) | the container image, native Ubuntu builds for every target (`70`, `75`, `80`, `86`, `89`, `120a`), build options and the Bash launchers |

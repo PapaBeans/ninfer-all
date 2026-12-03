@@ -1,5 +1,8 @@
 # Flint
 
+The serving core is instrumented for the [native scheduler timeline](scheduler-timeline.md):
+actual lanes, queue states, shared prefill, decode and explicitly scoped drafter/speculative calls.
+
 NInfer runs Recursive's [Flint](https://huggingface.co/RecursiveSI/flint) (`FlintForCausalLM`), a
 39.8B-parameter mixture-of-experts coding model with about 2.5B parameters active per token, from a
 llama.cpp GGUF: Unsloth's [UD-Q4_K_XL](https://huggingface.co/unsloth/flint-GGUF) or any other

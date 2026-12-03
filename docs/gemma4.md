@@ -1,5 +1,8 @@
 # Gemma 4 26B-A4B and 31B
 
+The serving core is instrumented for the [native scheduler timeline](scheduler-timeline.md):
+actual lanes, queue states, shared prefill, decode and explicitly scoped speculative rounds.
+
 NInfer runs two of Google's Gemma 4 models (`Gemma4ForConditionalGeneration`: the text model
 `Gemma4ForCausalLM` and its vision tower) from the official quantization-aware-trained GGUF
 releases: the MoE 26B-A4B,

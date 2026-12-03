@@ -114,6 +114,7 @@ bool takes_text(std::string_view arg) {
            arg == "--api-key" || arg == "--host" || arg == "--device-profile-path" ||
            arg == "--context-cost-presets" || arg == "--prefix-cache-file" ||
            arg == "--disk-kv-path" || arg == "--request-log-jsonl" ||
+           arg == "--scheduler-trace-jsonl" ||
            arg == "--thinking-budget-message" || arg == "--slot-save-path" ||
            arg == "--models-dir" || arg == "--models-preset" || arg == "--graft" ||
            arg == "--default-graft" || arg == "--ngram-table" || arg == "--ngram-profile" ||

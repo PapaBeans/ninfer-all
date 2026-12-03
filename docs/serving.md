@@ -2775,6 +2775,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--media-live-mib N` | all live prepared BF16 media payloads | `2048` |
 | `--media-preprocess-threads N` | bounded media preprocessing workers; `0` selects at most 16 from host concurrency | `0` |
 | `--request-log-jsonl FILE` | append full-precision server/request records | disabled |
+| `--scheduler-trace-jsonl FILE` | append native scheduler events for the [live timeline and Perfetto export](scheduler-timeline.md); requires a separate file from the request log | disabled |
 | `--request-log-max-mib N` | rotate the request log once it reaches N MiB: the file is renamed to `FILE.1`, older copies move up to `FILE.<keep>` and the oldest is dropped, and the new file starts with the `server_start` record; requires `--request-log-jsonl` | `0` (one unbounded file) |
 | `--request-log-keep N` | rotated request logs kept; `0` keeps none | `4` |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
@@ -3001,6 +3002,14 @@ fields and full precision. Operational records never contain prompts, generated 
 request bodies, credentials, or arbitrary client error messages.
 If a tool marker is returned to text because its structure or tool identity cannot be represented,
 Serve emits one warning with only the failure classification, never the generated markup.
+
+## Scheduler timeline
+
+`--scheduler-trace-jsonl FILE` records queue/lane states and host-observed prefill, decode, control
+and materialization intervals. The [NInfer VCR guide](scheduler-timeline.md) covers the local live
+viewer, agent-correlation headers, all-family instrumentation, Perfetto export and verification.
+This recording is separate from the aggregate request log below. Trace scopes distinguish exact
+batch membership from broader rounds; ready requests are not shown as continuously computing.
 
 ## Structured request log
 

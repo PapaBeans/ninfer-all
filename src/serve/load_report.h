@@ -9,8 +9,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace ninfer::serve {
+
+struct GpuDeviceIdentity {
+    int device = 0; // CUDA ordinal in this process; UUID is the stable identity.
+    std::string uuid;
+    std::string name;
+};
 
 // Capacity facts that are fixed once the Engine is ready. Captured at attach time because
 // Engine::memory_summary() takes the execution lock and must not be called per poll.
@@ -24,6 +31,7 @@ struct LoadCapacity {
     std::uint32_t device_state_slots   = 0;
     std::uint32_t host_state_slots     = 0;
     std::size_t host_kv_capacity_bytes = 0;
+    std::vector<GpuDeviceIdentity> gpu_devices;
 };
 
 // One poll: ingress occupancy plus the Engine's published runtime snapshot.

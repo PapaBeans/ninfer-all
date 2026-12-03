@@ -275,10 +275,16 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     PreparedRequest prepared;
     offer_answer_now(resolved.generation);
     try {
+        const ninfer::GenerationObservationOptions observation{
+            .trace_context = scheduler_trace_context(req, id),
+        };
+        if (!options_.scheduler_trace_jsonl.empty()) {
+            res.set_header("X-NInfer-Trace-Request-Id", observation.trace_context.request_id);
+        }
         prepared = service->prepare(
             resolved.generation,
             request.stream ? GenerationConsumerMode::Streaming : GenerationConsumerMode::Aggregate,
-            {}, [&req] { return client_disconnected(req); }, std::move(resolved.cache_hints));
+            observation, [&req] { return client_disconnected(req); }, std::move(resolved.cache_hints));
         prepared.model_hold = std::make_shared<ModelRegistry::Lease>(std::move(lease));
         enroll_answer_now(prepared, resolved.generation, res);
     } catch (const ApiException& exception) {

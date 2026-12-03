@@ -37,6 +37,17 @@ void set_socket_option(socket_t socket, int level, int option, const T& value) n
 
 } // namespace
 
+SchedulerTraceContext scheduler_trace_context(const httplib::Request& request,
+                                              std::string_view fallback_id) {
+    SchedulerTraceContext context;
+    context.request_id = request.get_header_value("X-NInfer-Request-Id");
+    if (context.request_id.empty()) { context.request_id = fallback_id; }
+    context.agent_id = request.get_header_value("X-NInfer-Agent-Id");
+    context.session_id = request.get_header_value("X-NInfer-Session-Id");
+    context.parent_agent_id = request.get_header_value("X-NInfer-Parent-Agent-Id");
+    return context;
+}
+
 void set_ngram_generation_header(httplib::Response& response, const NgramArchiveStats& stats) {
     if (has_ngram_generation(stats)) {
         response.set_header("X-NInfer-Draft-Generation", std::to_string(stats.generation));

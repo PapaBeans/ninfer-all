@@ -525,6 +525,9 @@ struct NgramTableOptions {
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
+    // Optional native scheduler event recording. Empty disables it. Engines using the same
+    // path share a bounded asynchronous writer and a single capture clock within this process.
+    std::string scheduler_trace_jsonl;
     // Message the model receives when it hits its thinking budget, before the canonical
     // </think> close the frontend appends when the message lacks it. Empty preserves the
     // model's built-in end-of-thinking control suffix.
