@@ -566,6 +566,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                the artifact must store (the default when it does)\n"
            "  --full-draft-head             draft with the full output head even when the\n"
            "                                artifact stores a proposal head\n"
+           "  --batched-dspark              opt in to Inkling 2 DSpark verification across lanes\n"
+           "                                (2..8 lanes, device experts, per-pass MXFP8 or BF16 KV)\n"
            "  --adaptive-mtp                each MTP round verifies 3..--draft-tokens\n"
            "                                drafts, the width the drafts' measured survival\n"
            "                                and round cost favor; greedy output is unchanged;\n"
@@ -1642,6 +1644,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             })) {
             continue;
         }
+        if (product::switch_option(arg, "batched-dspark", [&](bool on) {
+                options.speculative.batched_dspark = on;
+            })) {
+            continue;
+        }
         if (product::switch_option(arg, "adaptive-mtp", [&](bool on) {
                 options.speculative.mtp_policy = on ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
             })) {
@@ -2199,6 +2206,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
+    if (options.speculative.batched_dspark &&
+        options.speculative.backend != SpeculativeBackend::DSpark) {
+        throw std::invalid_argument("--batched-dspark requires --spec dspark");
+    }
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");

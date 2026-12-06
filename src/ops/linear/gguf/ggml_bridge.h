@@ -100,8 +100,9 @@ struct VectorOutput {
 };
 
 // out[r, c] <- epilogue(sum_k W[r, k] x[k, c]) for rows [0, rows) and columns [0, columns),
-// columns <= vector_columns(type). `weight` points at row 0; rows are `row_bytes` apart. The
-// activation is transposed where vector_activation_transposed(type, columns) says so.
+// `columns` may exceed a vector kernel's width; non-PTQ activations are tiled internally. PTQ1_0
+// keeps its existing `vector_columns(type)` single-launch limit because its lane path may use a
+// transposed activation. `weight` points at row 0; rows are `row_bytes` apart.
 void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                     const void* activation, int columns, const VectorOutput& out,
                     cudaStream_t stream);
@@ -116,7 +117,8 @@ struct VectorJob {
 inline constexpr int kMaxVectorJobs = 4;
 
 // vector_product for up to kMaxVectorJobs weights of one block type, K and row size in one launch,
-// each with its own activation and output (the products of one layer's input).
+// each with its own full-width activation and output (the products of one layer's input). Wide
+// non-PTQ activations are tiled into the type's vector-column width.
 void vector_products(GgmlType type, std::int64_t row_bytes, int k,
                      std::span<const VectorJob> products, int columns, cudaStream_t stream);
 

@@ -1188,7 +1188,7 @@ struct Executor::Impl {
         ma.hidden         = hidden;
         ma.begin          = 0;
         ma.end            = n;
-        ma.ring_begin     = std::max(0, n - kR);
+        ma.ring_begin     = c.rows.chunk || !options.batched_dspark ? std::max(0, n - kR) : 0;
         ma.eps            = dc.rms_norm_eps;
         ma.ring           = static_cast<float*>(d.contexts.p);
         ma.seq_stride     = std::int64_t(kR) * hidden;
@@ -1223,7 +1223,8 @@ struct Executor::Impl {
             ra.x           = kv;
             ra.stride      = 2 * kvd;
             ra.heads       = kv_heads;
-            ra.begin       = layer.cache.full ? 0 : std::max(0, n - d.window);
+            ra.begin       = (c.rows.chunk || !options.batched_dspark) && !layer.cache.full
+                                 ? std::max(0, n - d.window) : 0;
             ra.end         = n;
             ra.norm        = layer.context_key_norm;
             ra.eps         = dc.rms_norm_eps;
@@ -1502,7 +1503,8 @@ struct Executor::Impl {
 
     // Rows the staging buffers hold: a prompt step's tokens (a span's) or one row per sequence.
     [[nodiscard]] std::size_t staging_rows() const {
-        return std::max<std::size_t>({options.prefill_chunk, span_capacity, options.sequences});
+        return std::max<std::size_t>({options.prefill_chunk, span_capacity, options.sequences,
+                                      std::size_t(options.batched_dspark ? verify_rows() : 0)});
     }
 
     // The bytes of the buffers a call of `t` rows keeps across its visits (place_call).
@@ -1856,11 +1858,15 @@ struct Executor::Impl {
 
     static constexpr int kHeadRows = 64; // LM-head columns per FP32 plane pass
 
-    // Rows of a decode or verification call: a decode step of every sequence (up to
-    // ops::kMaximumDecodeRows), a verification of up to kMaxVectorColumns.
+    [[nodiscard]] int verify_rows() const {
+        const int width = int(options.draft_tokens) + 1;
+        return options.batched_dspark
+                   ? std::min(ops::kMaximumDecodeRows, int(options.sequences) * width)
+                   : std::min(gguf::kMaxVectorColumns, width);
+    }
+
     [[nodiscard]] int decode_rows() const {
-        return std::max<int>(std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
-                             std::min<int>(gguf::kMaxVectorColumns, int(options.draft_tokens) + 1));
+        return std::max(std::min(int(options.sequences), ops::kMaximumDecodeRows), verify_rows());
     }
 
     // Proposals of a block drafter for up to eight sequences at once; a decode step of more rows
@@ -1883,7 +1889,9 @@ struct Executor::Impl {
     }
 
     std::size_t plan_workspace() const {
-        const std::size_t t = options.prefill_chunk;
+        const std::size_t t = options.batched_dspark
+                                  ? std::max(options.prefill_chunk, std::uint32_t(decode_rows()))
+                                  : options.prefill_chunk;
         const std::size_t h = hidden;
         const std::size_t q_floats = std::size_t(query_heads) * kD;
         const std::size_t width    = config.moe_intermediate_size;
@@ -1974,6 +1982,12 @@ struct Executor::Impl {
         }
         const std::size_t decode = kernels::attention_workspace_floats(
             decode_rows(), query_heads, std::max(decode_splits_full, decode_splits_sliding)) * 4;
+        if (options.batched_dspark) {
+            const int rows = decode_rows();
+            add(3 * std::size_t(rows) * 2 * h * 4);
+            add(kernels::mix_split_floats(rows, hidden) * 4);
+            add(4 * q8_bytes(hidden, rows) + q8_bytes(query_heads * kD, rows));
+        }
         return bytes + moe + round_up(decode, kAlign) + gguf_scratch + (16u << 20);
     }
 
@@ -2397,6 +2411,8 @@ struct Executor::Impl {
         int first = 0;              // a prompt chunk's first position
         int kept  = 0;              // a prompt chunk's rows the sequence keeps
         bool keep = false;          // a decode or verification call keeps its rows' history
+        bool exact_verify = false; // keep decode arithmetic in wide verification calls
+        const std::int32_t* tokens = nullptr;
         int row_group = 1;          // a verification's rows a full visit's attention block takes
         kernels::Rows rows;
         States states;
@@ -2533,7 +2549,7 @@ struct Executor::Impl {
         const int t   = c.t, r = int(config.gate_rank);
         // Past kGemvRows rows the down products scale the inputs' rows as they load them; up to
         // kGemvRows the vector kernels read the concat rows.
-        const bool tiled = t > kernels::kGemvRows;
+        const bool tiled = t > kernels::kGemvRows && !c.exact_verify;
         auto* concat     = tiled ? nullptr
                                  : static_cast<float*>(workspace->alloc_bytes(
                                        std::size_t(count) * t * 2 * hidden * 4).data);
@@ -2580,9 +2596,10 @@ struct Executor::Impl {
         if (tiled) {
             kernels::control_down(r, down, ci, c.product_split, stream);
         } else {
-            kernels::gemm_f32_batch(r, t, 2 * hidden, down, c.product_split, stream);
+            kernels::gemm_f32_batch(r, t, 2 * hidden, down, c.product_split, stream, 0, 0,
+                                    c.exact_verify);
         }
-        kernels::gemm_f32_batch(hidden, t, r, up, c.product_split, stream);
+        kernels::gemm_f32_batch(hidden, t, r, up, c.product_split, stream, 0, 0, c.exact_verify);
         ca.eps          = eps;
         ca.query_stride = c.plane;
         set_outputs(c, ca.out, ca.out_q, ca.f32, ca.q8_stride, out_bf16, out_q, q_stride, out_f32);
@@ -2816,7 +2833,7 @@ struct Executor::Impl {
         products(qkv, t);
         if (guesses(c, v)) { read_ahead(c, v); }
         kernels::gemm_f32(query_heads, t, hidden, lp.sinks, f32_in(0), sinks, c.product_split,
-                          stream);
+                          stream, 0, 0, c.exact_verify);
         float* taps = nullptr;
         const int tap_columns = 2 * kv_heads * kTaps;
         if (lp.full) {
@@ -2832,7 +2849,7 @@ struct Executor::Impl {
             tap_batch.out[1]   = taps + kv_heads * kTaps;
             tap_batch.count    = 2;
             kernels::gemm_f32_batch(kv_heads * kTaps, t, hidden, tap_batch, c.product_split, stream,
-                                    0, tap_columns);
+                                    0, tap_columns, c.exact_verify);
         }
         auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
         auto* r = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * query_heads * rel * 4).data);
@@ -3245,7 +3262,8 @@ struct Executor::Impl {
         auto* weights    = static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * 4).data);
         auto* pair_scale = static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * 4).data);
         auto* logits     = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * e * 4).data);
-        kernels::gemm_f32(e, t, hidden, p.router, c.ffn_f32, logits, c.product_split, stream);
+        kernels::gemm_f32(e, t, hidden, p.router, c.ffn_f32, logits, c.product_split, stream, 0, 0,
+                          c.exact_verify);
         kernels::RouteArgs route;
         route.hidden        = hidden;
         route.tokens        = t;
@@ -3816,14 +3834,14 @@ struct Executor::Impl {
         if (spark) {
             c.spark_taps = static_cast<float*>(take(std::size_t(spark->taps - 1) * c.plane * 4));
         }
-        if (t <= kernels::kSplitRows) {
+        if (t <= kernels::kSplitRows || c.exact_verify) {
             c.split = static_cast<float*>(take(kernels::mix_split_floats(t, hidden) * 4));
         }
     }
 
     void run_with_taps(Call& c, std::span<const ImageRows> images, int tap_first, int tap_rows) {
         place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
-        embed(c, images);
+        embed(c, images, c.tokens);
         c.guess = guess_budget > 0 && c.t == 1 && !c.chunk && c.q8;
         for (std::size_t v = 0; v < main_visits; ++v) {
             visit(c, v);
@@ -3852,7 +3870,7 @@ struct Executor::Impl {
     // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
     // keeps them for commit(). Both keep every row's convolution history (positions a later call
     // rewrites when commit() keeps fewer).
-    void decode_body(int b, bool keep, int row_group = 1) {
+    void decode_body(int b, bool keep, int row_group = 1, int first = 0) {
         workspace->reset();
         auto scope = workspace->scope();
         Call c;
@@ -3860,15 +3878,21 @@ struct Executor::Impl {
         c.row_group      = row_group;
         // Up to kMaxVectorColumns rows take the vector kernels' q8_1 rows, a decode step of more
         // (up to ops::kMaximumDecodeRows) a prompt chunk's BF16 rows and matrix kernels.
-        c.q8             = !bf16_rows && b <= gguf::kMaxVectorColumns;
+        c.exact_verify   = !keep && options.batched_dspark && !bf16_rows;
+        c.q8             = !bf16_rows && (b <= gguf::kMaxVectorColumns || c.exact_verify);
         c.keep           = true;
-        c.rows.positions = static_cast<const std::int32_t*>(d_positions.p);
-        c.rows.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+        c.tokens         = static_cast<const std::int32_t*>(d_tokens.p) + first;
+        c.rows.positions = static_cast<const std::int32_t*>(d_positions.p) + first;
+        c.rows.sequences = static_cast<const std::int32_t*>(d_sequences.p) + first;
         c.rows.tokens    = b;
         c.plane          = std::int64_t(b) * hidden;
         c.spark_rows     = b;
         run_with_taps(c, {}, 0, spine ? b : 0);
-        finish_logits({&c, 1}, b);
+        if (first == 0) {
+            finish_logits({&c, 1}, b);
+        } else {
+            final_head(c, b, 0, b, logits_out() + std::int64_t(first) * vocab);
+        }
         if (spine && keep) {
             const int step = int(std::min(options.sequences, kSpineRows));
             for (int at = 0; at < b; at += step) {
@@ -3954,7 +3978,8 @@ struct Executor::Impl {
             }
             rows += int(w);
         }
-        if (std::size_t(rows) != tokens.size() || rows > gguf::kMaxVectorColumns) {
+        if (std::size_t(rows) != tokens.size() ||
+            rows > (options.batched_dspark ? verify_rows() : gguf::kMaxVectorColumns)) {
             throw std::invalid_argument("inkling2 verify: invalid width");
         }
         std::vector<std::int32_t> pos(rows), seq(rows);
@@ -3974,9 +3999,15 @@ struct Executor::Impl {
         }
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
         stage(tokens, pos, seq);
-        // A full visit's attention reads each key tile once for up to four rows of a sequence.
-        run_graph(16 + std::uint32_t(rows),
-                  [&] { decode_body(rows, false, std::min(rows, kernels::kMaxRowGroup)); });
+        // Verification preserves decode arithmetic. BF16 tiles read earlier rows from the cache.
+        const bool wide = options.batched_dspark;
+        run_graph((wide ? 0x20000U : 16U) + std::uint32_t(rows), [&] {
+            const int tile = wide && !bf16_rows ? rows : gguf::kMaxVectorColumns;
+            for (int first = 0; first < rows; first += tile) {
+                const int width = std::min(tile, rows - first);
+                decode_body(width, false, std::min(width, kernels::kMaxRowGroup), first);
+            }
+        });
         verify_widths = std::move(row_widths);
     }
 

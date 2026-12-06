@@ -752,6 +752,44 @@ detail::VecStore vector_store(const VectorOutput& out) {
                             static_cast<int>(out.activation)};
 }
 
+void vector_launch_columns(GgmlType type, const detail::VecJobs& jobs, int columns, bool fused,
+                           cudaStream_t stream) {
+    if (columns <= 0) { throw std::invalid_argument("gguf vector product: columns must be positive"); }
+    const int width = vector_columns(type);
+    if (type == GgmlType::PTQ1_0 && columns > width) {
+        throw std::invalid_argument("gguf vector product: PTQ1_0 exceeds its vector-column limit");
+    }
+    const auto launch = detail::vector_launch(type);
+    if (columns <= width) {
+        launch(jobs, columns, fused, stream);
+        return;
+    }
+
+    // Non-PTQ activations are planar q8_1: tile `qs` by columns * K and `ds` by
+    // columns * (K / 32), then advance each strided output plane by the same column.
+    for (int first = 0; first < columns; first += width) {
+        const int tile_columns = std::min(width, columns - first);
+        detail::VecJobs tile{};
+        tile.count = jobs.count;
+        for (int i = 0; i < jobs.count; ++i) {
+            tile.job[i] = jobs.job[i];
+            detail::VecArgs& job = tile.job[i];
+            job.qs += std::int64_t(first) * job.k;
+            job.ds += std::int64_t(first) * (job.k / 32);
+            if (job.out.bf16 != nullptr) {
+                job.out.bf16 += std::int64_t(first) * job.out.column_stride;
+            }
+            if (job.out.f32 != nullptr) {
+                job.out.f32 += std::int64_t(first) * job.out.column_stride;
+            }
+            if (job.out.gate != nullptr) {
+                job.out.gate += std::int64_t(first) * job.out.gate_column_stride;
+            }
+        }
+        launch(tile, tile_columns, fused, stream);
+    }
+}
+
 } // namespace
 
 void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
@@ -761,7 +799,7 @@ void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
     jobs.job[0] =
         detail::vector_args(weight, row_bytes, rows, k, activation, columns, vector_store(out));
     jobs.count = 1;
-    detail::vector_launch(type)(jobs, columns, false, stream);
+    vector_launch_columns(type, jobs, columns, false, stream);
 }
 
 void vector_products(GgmlType type, std::int64_t row_bytes, int k,
@@ -774,7 +812,7 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
         jobs.job[jobs.count++] = detail::vector_args(p.weight, row_bytes, p.rows, k, p.activation,
                                                      columns, vector_store(p.out));
     }
-    detail::vector_launch(type)(jobs, columns, false, stream);
+    vector_launch_columns(type, jobs, columns, false, stream);
 }
 
 void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
@@ -787,7 +825,7 @@ void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, in
     detail::VecJobs jobs{};
     jobs.job[0] = detail::vector_args(weight, row_bytes, rows, k, activation, columns, store);
     jobs.count  = 1;
-    detail::vector_launch(type)(jobs, columns, true, stream);
+    vector_launch_columns(type, jobs, columns, true, stream);
 }
 
 std::size_t moe_routing_bytes(int experts, int pairs) {

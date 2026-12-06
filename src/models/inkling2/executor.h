@@ -97,6 +97,7 @@ struct ExecutorOptions {
     bool dspine = false;
     // Drafts with the model's DSpark drafter (Model::dspark(); its block of drafts a round).
     bool dspark = false;
+    bool batched_dspark = false;
     // Drafts with the model's DFlash2 drafter (Model::dflash2(); draft_tokens of them at most, its
     // block less one).
     bool dflash2 = false;

@@ -102,7 +102,8 @@ void mix(const MixArgs& args, cudaStream_t stream);
 // gemm_split_floats(1, k) floats.
 inline constexpr int kGemvRows = 8;
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, float* split,
-              cudaStream_t stream, std::int64_t x_stride = 0, std::int64_t out_stride = 0);
+              cudaStream_t stream, std::int64_t x_stride = 0, std::int64_t out_stride = 0,
+              bool vector_only = false);
 
 // The floats of `split` a call of `count` products over k values needs past kGemvRows rows (zero
 // for k below 128).
@@ -119,7 +120,8 @@ struct GemvBatch {
     int count = 0;
 };
 void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split, cudaStream_t stream,
-                    std::int64_t x_stride = 0, std::int64_t out_stride = 0);
+                    std::int64_t x_stride = 0, std::int64_t out_stride = 0,
+                    bool vector_only = false);
 
 // The loop controllers of up to four inputs: concat[i][t] = [rms(x_i[t]); rms(message_i[t])]
 // (kMixEps, no weight), [count][T][2 hidden] FP32, and the two RMS scales of each row,

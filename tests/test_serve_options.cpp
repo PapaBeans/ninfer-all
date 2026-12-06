@@ -1636,6 +1636,19 @@ int main() {
 
     // Every option the parser accepts is described in the grouped help.
     const std::string serve_help = serve_usage_text("ninfer-serve");
+    failures += check(!parse({"ninfer-serve", "model.ninfer", "--spec", "dspark"})
+                           .speculative.batched_dspark,
+                      "--batched-dspark did not default off");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dspark",
+                             "--batched-dspark"}).speculative.batched_dspark,
+                      "--batched-dspark was not preserved with DSpark");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--batched-dspark"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--batched-dspark was accepted with DFlash2");
+    }
     for (const std::string_view flag : {"--adaptive-mtp",
                                         "--admin-token",
                                         "--api-key",

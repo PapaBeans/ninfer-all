@@ -618,6 +618,10 @@ public:
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        if (options.speculative.batched_dspark &&
+            !runtime::is_inkling2_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--batched-dspark requires an Inkling 2 artifact");
+        }
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);

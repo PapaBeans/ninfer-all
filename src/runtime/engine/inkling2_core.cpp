@@ -1,4 +1,6 @@
 #include "runtime/engine/inkling2_core.h"
+
+#include <ninfer/ops/batch_rows.h>
 #include "runtime/engine/scheduler_trace.h"
 
 #include "artifact/formats.h"
@@ -280,6 +282,18 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.draft_tokens  = dspine ? speculative.draft_tokens : lookup_drafts;
     executor.dspine        = dspine;
     executor.dspark        = dspark;
+    executor.batched_dspark = speculative.batched_dspark;
+    if (executor.batched_dspark &&
+        (!dspark || executor.sequences < 2 || executor.sequences > ops::kMaximumVerifyRows ||
+         model->expert_residency() != ExpertResidency::Device || model->expert_parallel() ||
+         executor.loop_kv != LoopKvCache::PerPass ||
+         executor.loop_cd_omega != 0.0F ||
+         (executor.kv_cache != KvCacheStorage::Mxfp8 &&
+          executor.kv_cache != KvCacheStorage::BFloat16))) {
+        throw std::invalid_argument(
+            "--batched-dspark requires DSpark, 2..8 lanes, device-resident experts on one GPU, "
+            "per-pass MXFP8 or BF16 KV, and LoopCD off");
+    }
     executor.dflash2       = dflash2;
     executor.sampled_drafts = dspark && options.gumbel_sampling;
     if (block) {
@@ -487,10 +501,12 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         const auto& dc = *model->dspark_config();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Inkling 2: DSpark drafter, %u layers over a block of %u, up to %u "
-                           "drafts a round for one decoding request%s; its contexts %.1f MiB",
+                           "drafts a round %s%s; its contexts %.1f MiB",
                            dc.num_hidden_layers, dc.block_size,
                            speculative.draft_tokens != 0 ? speculative.draft_tokens
                                                          : dc.block_size - 1,
+                           executor.batched_dspark ? "with batched target verification"
+                                                   : "for one decoding request",
                            lookup_drafts != 0 ? " where no context lookup matches" : "",
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
     }
@@ -2760,8 +2776,12 @@ struct Inkling2Core::Impl {
     // its own experts, so the rows a round adds cost more as requests join; Gemma 4's measurement of
     // this on an RTX 3090 (two requests gain with one draft each and lose with three, four lose with
     // one) sets the same bounds here.
-    // A block drafter drafts for one request at a time.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
+        if (block_drafts != 0 && instance.executor->options().batched_dspark &&
+            decoding > 0 && decoding <= std::size_t(ops::kMaximumVerifyRows)) {
+            const auto columns = std::uint32_t(ops::kMaximumDecodeRows / decoding);
+            return std::min(block_drafts, columns - 1);
+        }
         if (block_drafts != 0) { return decoding == 1 ? drafts : 0U; }
         return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
     }

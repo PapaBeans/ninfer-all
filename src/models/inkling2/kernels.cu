@@ -3238,7 +3238,7 @@ std::size_t mix_split_floats(int tokens, int hidden) {
 
 namespace {
 
-bool split_mix(const MixArgs& a) { return a.split != nullptr && a.tokens <= kSplitRows; }
+bool split_mix(const MixArgs& a) { return a.split != nullptr; }
 
 // The split mix's passes after its sums.
 void mix_split_rows(const MixArgs& a, cudaStream_t stream) {
@@ -3272,10 +3272,18 @@ void mix(const MixArgs& args, cudaStream_t stream) {
 }
 
 void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, float* split,
-              cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride) {
+              cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride,
+              bool vector_only) {
     if (m <= 0 || n <= 0) { return; }
     if (x_stride == 0) { x_stride = k; }
     if (out_stride == 0) { out_stride = m; }
+    if (vector_only && n > kGemvRows) {
+        for (int first = 0; first < n; first += kGemvRows) {
+            gemm_f32(m, std::min(kGemvRows, n - first), k, w, x + first * x_stride,
+                     out + first * out_stride, nullptr, stream, x_stride, out_stride);
+        }
+        return;
+    }
     if (n <= kGemvRows) {
         const auto gemv = [&](auto tokens) {
             ninfer::pdl::launch_arch(m, kGemvThreads, 0, stream,
@@ -3309,13 +3317,26 @@ static_assert(kMaxGemvBatch == ops::kF32TileProducts, "one launch for a batch of
 std::size_t gemm_split_floats(int count, int k) { return ops::f32_tile_split_floats(count, k); }
 
 void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split,
-                    cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride) {
+                    cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride,
+                    bool vector_only) {
     if (batch.count < 0 || batch.count > kMaxGemvBatch) {
         throw std::invalid_argument("inkling2 gemm_f32_batch: at most 8 products");
     }
     if (m <= 0 || n <= 0 || batch.count == 0) { return; }
     if (x_stride == 0) { x_stride = k; }
     if (out_stride == 0) { out_stride = m; }
+    if (vector_only && n > kGemvRows) {
+        for (int first = 0; first < n; first += kGemvRows) {
+            GemvBatch tile = batch;
+            for (int e = 0; e < tile.count; ++e) {
+                tile.x[e] += first * x_stride;
+                tile.out[e] += first * out_stride;
+            }
+            gemm_f32_batch(m, std::min(kGemvRows, n - first), k, tile, nullptr, stream,
+                           x_stride, out_stride);
+        }
+        return;
+    }
     if (n > kGemvRows) {
         ops::F32TileBatch b;
         for (int e = 0; e < batch.count; ++e) {
@@ -3597,7 +3618,7 @@ void residual(const ResidualArgs& args, cudaStream_t stream) {
     }
     const int threads = row_threads(args.hidden);
     // A short call given the split scratch spreads its rows over one-warp blocks.
-    if (args.mix.split != nullptr && args.rows.tokens <= kSplitRows &&
+    if (args.mix.split != nullptr &&
         (args.mix.query_count == 0 || args.mix.tokens == args.rows.tokens)) {
         ninfer::pdl::launch_arch(dim3(unsigned(row_warps(args.hidden)), unsigned(args.rows.tokens)),
                                  32, 0, stream, residual_split_kernel, args);
